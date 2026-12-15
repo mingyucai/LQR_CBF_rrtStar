@@ -48,9 +48,6 @@ pytest
 ### Planning & Telemetry Dashboard
 ![LQR-CBF-RRT* Dashboard](figures/LQR-CBF_result.PNG)
 
-### Demonstration of LQR-CBF-RRT*
-<img width="612" alt="Screenshot 2023-07-25 at 18 30 08" src="https://github.com/gy2256/LQR_CBF_rrtStar/assets/4914320/fe97a0fd-4b88-4b9b-9a5b-c6833e44ff74">
-
 ### Hardware Platform
 Validated on a customized DJI RoboMaster with four omnidirectional wheels, a Raspberry Pi running ROS 2, and OptiTrack motion capture.
 
