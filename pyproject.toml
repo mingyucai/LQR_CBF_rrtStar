@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lqr-cbf-rrt-star"
+version = "1.0.0"
+description = "LQR-CBF-RRT*: Safe and Optimal Kinodynamic Motion Planning"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+    "scikit-learn>=1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+lqr-cbf-rrt-star = "lqr_cbf_rrt_star.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lqr_cbf_rrt_star*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
