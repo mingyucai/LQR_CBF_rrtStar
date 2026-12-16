@@ -480,6 +480,7 @@ class LQRCBFRRTStar:
         on_progress: Optional[Callable[[PlanningSnapshot], None]] = None,
         progress_interval: int = 25,
         record_history: bool = True,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> PlanResult:
         """Run LQR-CBF-RRT* planning for ``config.max_iter`` iterations.
 
@@ -488,6 +489,7 @@ class LQRCBFRRTStar:
                 and upon completion with a ``PlanningSnapshot`` for live visualization or telemetry.
             progress_interval: Number of iterations between progress snapshots.
             record_history: Whether to record periodic incumbent cost convergence points.
+            cancel_check: Optional predicate returning True to abort planning early.
         """
         t0 = time.perf_counter()
         self.steerer.reset_cache_stats()
@@ -497,8 +499,15 @@ class LQRCBFRRTStar:
             if on_progress is not None
             else max(25, self.config.max_iter // 16)
         )
+        completed_iters = 0
 
         for k in range(self.config.max_iter):
+            if cancel_check is not None and cancel_check():
+                break
+            completed_iters = k + 1
+            if on_progress is not None:
+                # Yield the GIL briefly so GUI event loops stay responsive during planning
+                time.sleep(0.001)
             rx, ry, is_goal = self._sample_point()
             node_near = self._nearest_node(rx, ry)
             steer_res = self._steer_toward(node_near, rx, ry, is_goal=is_goal)
@@ -568,13 +577,13 @@ class LQRCBFRRTStar:
         if best_goal is not None:
             final_len = best_goal[0].path_length + best_goal[1].path_length
             final_cost = best_goal[0].cost + best_goal[1].total_cost
-            if not cost_history or cost_history[-1][0] != self.config.max_iter:
-                cost_history.append((self.config.max_iter, final_len, final_cost))
+            if not cost_history or cost_history[-1][0] != completed_iters:
+                cost_history.append((completed_iters, final_len, final_cost))
 
         if on_progress is not None:
             on_progress(
                 self._build_snapshot(
-                    iteration=self.config.max_iter,
+                    iteration=completed_iters,
                     elapsed=elapsed,
                     cost_history=cost_history,
                     incumbent=best_goal,
@@ -589,7 +598,7 @@ class LQRCBFRRTStar:
                 controls=np.empty((0, self.model.control_dim), dtype=np.float64),
                 path_length=float("inf"),
                 total_cost=float("inf"),
-                iterations=self.config.max_iter,
+                iterations=completed_iters,
                 tree_size=len(self.nodes),
                 elapsed_seconds=elapsed,
                 gain_cache_hits=self.steerer.cache_hits,
@@ -610,7 +619,7 @@ class LQRCBFRRTStar:
             controls=controls,
             path_length=path_length,
             total_cost=total_cost,
-            iterations=self.config.max_iter,
+            iterations=completed_iters,
             tree_size=len(self.nodes),
             elapsed_seconds=elapsed,
             gain_cache_hits=self.steerer.cache_hits,

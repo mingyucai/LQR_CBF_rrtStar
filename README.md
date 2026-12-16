@@ -43,6 +43,16 @@ python -m lqr_cbf_rrt_star --model double_integrator --max-iter 600 --adaptive -
 pytest
 ```
 
+## macOS Desktop App
+
+Launch interactively from source or package into a standalone double-clickable `.app` bundle (no external dependencies required):
+
+```bash
+pip install -e ".[app]"
+lqr-cbf-rrt-star-app                # Run desktop studio directly
+./packaging/build_macos_app.sh      # Build dist/LQR-CBF-RRT-Star.app
+```
+
 ## Simulation and Experiment
 
 ### Planning & Telemetry Dashboard

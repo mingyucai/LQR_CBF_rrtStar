@@ -16,12 +16,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+app = [
+    "PySide6-Essentials>=6.7",
+    "pyinstaller>=6.0",
+]
 dev = [
     "pytest>=7.4",
 ]
 
 [project.scripts]
 lqr-cbf-rrt-star = "lqr_cbf_rrt_star.cli:main"
+lqr-cbf-rrt-star-app = "lqr_cbf_rrt_star.app:run_app"
 
 [tool.setuptools.packages.find]
 include = ["lqr_cbf_rrt_star*"]
