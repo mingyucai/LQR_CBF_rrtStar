@@ -11,11 +11,12 @@ from typing import Callable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from lqr_cbf_rrt_star.adaptive_sampling import CEMAdaptiveSampler
+from lqr_cbf_rrt_star.adaptive_sampling import SamplingStrategy
 from lqr_cbf_rrt_star.cbf import CBFSafetyFilter
 from lqr_cbf_rrt_star.config import PlannerConfig, PlanningSnapshot, PlanResult, SteerResult
-from lqr_cbf_rrt_star.dynamics import DynamicalModel, create_model
+from lqr_cbf_rrt_star.dynamics import DynamicalModel
 from lqr_cbf_rrt_star.env import Environment
+from lqr_cbf_rrt_star.factory import PlannerFactory
 from lqr_cbf_rrt_star.lqr_planner import LQRSteerer
 
 logger = logging.getLogger(__name__)
@@ -57,19 +58,41 @@ class LQRCBFRRTStar:
         goal: Sequence[float],
         env: Optional[Environment] = None,
         config: Optional[PlannerConfig] = None,
+        *,
+        model: Optional[DynamicalModel] = None,
+        cbf_filter: Optional[CBFSafetyFilter] = None,
+        steerer: Optional[LQRSteerer] = None,
+        sampler: Optional[SamplingStrategy] = None,
     ) -> None:
         self.config = config or PlannerConfig()
-        self.env = env or Environment.default(safety_margin=self.config.cbf.safety_margin)
-        self.model: DynamicalModel = create_model(self.config.system_type, self.config.lqr)
-        self.cbf_filter = CBFSafetyFilter(self.env, self.config.cbf)
-        self.steerer = LQRSteerer(self.model, self.cbf_filter, self.config.lqr)
-        self.adaptive_sampler = CEMAdaptiveSampler(self.env, self.config.adaptive_sampling)
+        self.env = env or PlannerFactory.create_environment(self.config)
+        self.model: DynamicalModel = model or PlannerFactory.create_model(self.config)
+
+        if cbf_filter is None or steerer is None:
+            default_cbf, default_strategy = PlannerFactory.create_safety_filter(
+                self.env, self.config
+            )
+            self.cbf_filter = cbf_filter or default_cbf
+            self.steerer = steerer or PlannerFactory.create_steerer(
+                self.model, self.cbf_filter, default_strategy, self.config
+            )
+        else:
+            self.cbf_filter = cbf_filter
+            self.steerer = steerer
+
         self.rng = np.random.default_rng(self.config.seed)
 
         self.start_state, _ = self._parse_endpoint(start, reference=None)
         self.goal_state, self._goal_heading_specified = self._parse_endpoint(
             goal, reference=self.start_state
         )
+
+        goal_xy = (float(self.goal_state[0]), float(self.goal_state[1]))
+        self.sampler: SamplingStrategy = sampler or PlannerFactory.create_sampler(
+            self.env, goal_xy, self.config
+        )
+        # Backward-compatible alias for code inspecting planner.adaptive_sampler
+        self.adaptive_sampler: SamplingStrategy = self.sampler
 
         margin = self.config.cbf.safety_margin
         if not self.env.is_point_safe(
@@ -126,23 +149,8 @@ class LQRCBFRRTStar:
         self.nodes.append(node)
 
     def _sample_point(self) -> Tuple[float, float, bool]:
-        """Sample a target 2D point (x, y, is_goal)."""
-        if self.rng.random() < self.config.goal_sample_rate:
-            return float(self.goal_state[0]), float(self.goal_state[1]), True
-
-        if (
-            self.config.adaptive_sampling.enabled
-            and self.adaptive_sampler.is_ready
-            and self.rng.random() < self.config.adaptive_sampling.ce_prob
-        ):
-            pt = self.adaptive_sampler.sample(self.rng)
-            if pt is not None:
-                return pt[0], pt[1], False
-
-        m = self.config.cbf.safety_margin
-        x = float(self.rng.uniform(self.env.x_range[0] + m, self.env.x_range[1] - m))
-        y = float(self.rng.uniform(self.env.y_range[0] + m, self.env.y_range[1] - m))
-        return x, y, False
+        """Delegate 2D target sampling to the injected SamplingStrategy."""
+        return self.sampler.sample_point(self.rng)
 
     def _nearest_node(self, x: float, y: float) -> TreeNode:
         """Find tree node with minimum Euclidean 2D distance to (x, y)."""
@@ -202,12 +210,7 @@ class LQRCBFRRTStar:
             else:
                 target = self.model.target_state_for_steering(node_near.state, (rx, ry))
 
-        res = self.steerer.steer(
-            node_near.state,
-            target,
-            cbf_check=True,
-            solve_qp=self.config.solve_qp,
-        )
+        res = self.steerer.steer(node_near.state, target)
         if res.num_steps == 0 or res.path_length < self.config.min_edge_length:
             return None
         return res
@@ -236,12 +239,7 @@ class LQRCBFRRTStar:
             if nb.cost + lb_dist >= best_cost:
                 continue
 
-            cand = self.steerer.steer(
-                nb.state,
-                target_state,
-                cbf_check=True,
-                solve_qp=self.config.solve_qp,
-            )
+            cand = self.steerer.steer(nb.state, target_state)
             if cand.reached and (nb.cost + cand.total_cost) < best_cost - 1e-9:
                 best_parent = nb
                 best_steer = cand
@@ -289,12 +287,7 @@ class LQRCBFRRTStar:
             if self._is_ancestor(nb, node_new):
                 continue
 
-            cand = self.steerer.steer(
-                node_new.state,
-                nb.state,
-                cbf_check=True,
-                solve_qp=self.config.solve_qp,
-            )
+            cand = self.steerer.steer(node_new.state, nb.state)
             new_cost = node_new.cost + cand.total_cost
             if cand.reached and new_cost < nb.cost - 1e-9:
                 old_parent = nb.parent
@@ -324,29 +317,22 @@ class LQRCBFRRTStar:
         segments.reverse()
         return np.vstack(segments)
 
-    def _try_extend_to_goal_for_cem(self, node_new: TreeNode) -> None:
-        """Attempt direct LQR-CBF connection to goal to harvest elite trajectories for CEM."""
+    def _try_extend_to_goal(self, node_new: TreeNode) -> None:
+        """Attempt direct LQR-CBF connection to goal when requested by the sampler."""
         dist = math.hypot(
             float(self.goal_state[0]) - node_new.x,
             float(self.goal_state[1]) - node_new.y,
         )
-        within_goal_region = dist <= self.config.goal_radius
-        if not within_goal_region:
-            if self.rng.random() > self.config.adaptive_sampling.goal_extend_prob:
-                return
+        if not self.sampler.should_extend_to_goal(dist, self.config.goal_radius, self.rng):
+            return
 
         target_goal = self._goal_state_from(node_new.state)
-        goal_steer = self.steerer.steer(
-            node_new.state,
-            target_goal,
-            cbf_check=True,
-            solve_qp=self.config.solve_qp,
-        )
+        goal_steer = self.steerer.steer(node_new.state, target_goal)
         if goal_steer.reached:
             self._goal_trajectories_found += 1
             total_cost = node_new.cost + goal_steer.total_cost
             traj_xy = self._backtrack_xy(node_new, goal_steer.states)
-            self.adaptive_sampler.add_trajectory(total_cost, traj_xy)
+            self.sampler.add_trajectory(total_cost, traj_xy)
 
     def _find_best_goal_connection(self) -> Optional[Tuple[TreeNode, SteerResult]]:
         """Find the tree node inside goal_radius yielding the lowest-cost safe path to goal."""
@@ -378,12 +364,7 @@ class LQRCBFRRTStar:
                 break
 
             target_goal = self._goal_state_from(node.state)
-            res = self.steerer.steer(
-                node.state,
-                target_goal,
-                cbf_check=True,
-                solve_qp=self.config.solve_qp,
-            )
+            res = self.steerer.steer(node.state, target_goal)
             if res.reached:
                 total = node.cost + res.total_cost
                 if total < best_cost:
@@ -474,11 +455,7 @@ class LQRCBFRRTStar:
                 incumbent[0], incumbent[1]
             )
 
-        kde_grid = (
-            self.adaptive_sampler.evaluate_grid_density()
-            if self.config.adaptive_sampling.enabled and self.adaptive_sampler.is_ready
-            else None
-        )
+        kde_grid = self.sampler.evaluate_grid_density()
 
         return PlanningSnapshot(
             iteration=iteration,
@@ -551,8 +528,7 @@ class LQRCBFRRTStar:
                 if neighbor_indices:
                     self._rewire(node_new, neighbor_indices)
 
-                if self.config.adaptive_sampling.enabled:
-                    self._try_extend_to_goal_for_cem(node_new)
+                self._try_extend_to_goal(node_new)
 
             iter_num = k + 1
             should_emit = on_progress is not None and (

@@ -11,8 +11,8 @@ import numpy as np
 
 from lqr_cbf_rrt_star.config import PlannerConfig, SystemType
 from lqr_cbf_rrt_star.env import Environment
+from lqr_cbf_rrt_star.factory import PlannerFactory
 from lqr_cbf_rrt_star.mpc_tracker import MPCTracker
-from lqr_cbf_rrt_star.rrt_star import LQRCBFRRTStar
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -107,7 +107,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         search_radius=args.search_radius,
     )
     env = Environment.default(safety_margin=config.cbf.safety_margin)
-    planner = LQRCBFRRTStar(start=args.start, goal=args.goal, env=env, config=config)
+    planner = PlannerFactory.create_planner(
+        start=args.start, goal=args.goal, config=config, env=env
+    )
 
     needs_interactive = args.show or args.live or args.animate_execution
     needs_plotting = (

@@ -1,7 +1,8 @@
-"""Cross-Entropy Method (CEM) adaptive importance sampling with KDE."""
+"""Sampling strategies: UniformGoalBiasedSampler and CEM-KDE adaptive importance sampling."""
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -12,26 +13,82 @@ from lqr_cbf_rrt_star.config import AdaptiveSamplingConfig
 from lqr_cbf_rrt_star.env import Environment
 
 
+class SamplingStrategy(ABC):
+    """Strategy interface for generating 2D sample targets in RRT*."""
+
+    @abstractmethod
+    def sample_point(self, rng: np.random.Generator) -> Tuple[float, float, bool]:
+        """Return ``(x, y, is_goal)`` target sample."""
+
+    def should_extend_to_goal(self, dist_to_goal: float, goal_radius: float, rng: np.random.Generator) -> bool:
+        """Whether the planner should attempt an extra goal extension for this node."""
+        return False
+
+    def add_trajectory(self, cost: float, traj_xy: np.ndarray) -> None:
+        """Notify strategy when a safe goal-reaching trajectory is found (no-op by default)."""
+
+    def evaluate_grid_density(self) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Optional ``(xx, yy, density)`` grid for visualization."""
+        return None
+
+    @property
+    def is_ready(self) -> bool:
+        return False
+
+
+class UniformGoalBiasedSampler(SamplingStrategy):
+    """Standard uniform workspace sampler with goal-bias probability."""
+
+    def __init__(
+        self,
+        env: Environment,
+        goal_xy: Tuple[float, float],
+        goal_sample_rate: float = 0.10,
+        safety_margin: Optional[float] = None,
+    ) -> None:
+        self.env = env
+        self.goal_xy = (float(goal_xy[0]), float(goal_xy[1]))
+        self.goal_sample_rate = float(goal_sample_rate)
+        self.margin = env.safety_margin if safety_margin is None else float(safety_margin)
+
+    def sample_point(self, rng: np.random.Generator) -> Tuple[float, float, bool]:
+        if rng.random() < self.goal_sample_rate:
+            return self.goal_xy[0], self.goal_xy[1], True
+        x = float(rng.uniform(self.env.x_range[0] + self.margin, self.env.x_range[1] - self.margin))
+        y = float(rng.uniform(self.env.y_range[0] + self.margin, self.env.y_range[1] - self.margin))
+        return x, y, False
+
+
 @dataclass
 class _TrajectoryRecord:
     cost: float
     points_xy: np.ndarray  # shape (K, 2)
 
 
-class CEMAdaptiveSampler:
-    """Importance sampler that fits a Gaussian KDE to elite goal-reaching trajectories.
+class CEMAdaptiveSampler(SamplingStrategy):
+    """Cross-Entropy Method (CEM) importance sampler using a Gaussian KDE over elite paths.
 
-    Tracks convergence via the normalized discrete KL divergence between consecutive
-    proposal distributions over the workspace grid.
+    Composes a ``UniformGoalBiasedSampler`` fallback for exploration and goal bias while
+    drawing exploitation samples from the fitted KDE with probability ``config.ce_prob``.
     """
 
     def __init__(
         self,
         env: Environment,
         config: Optional[AdaptiveSamplingConfig] = None,
+        goal_xy: Tuple[float, float] = (0.0, 0.0),
+        goal_sample_rate: float = 0.10,
+        safety_margin: Optional[float] = None,
     ) -> None:
         self.env = env
         self.config = config or AdaptiveSamplingConfig()
+        self.margin = env.safety_margin if safety_margin is None else float(safety_margin)
+        self._fallback = UniformGoalBiasedSampler(
+            env=env,
+            goal_xy=goal_xy,
+            goal_sample_rate=goal_sample_rate,
+            safety_margin=self.margin,
+        )
         self._pool: List[_TrajectoryRecord] = []
         self._kde: Optional[KernelDensity] = None
         self._prev_grid_probs: Optional[np.ndarray] = None
@@ -40,7 +97,6 @@ class CEMAdaptiveSampler:
         self.converged: bool = False
         self.last_kl_divergence: Optional[float] = None
 
-        # Precompute evaluation grid over the workspace
         n_grid = self.config.grid_resolution
         xg = np.linspace(env.x_range[0], env.x_range[1], n_grid)
         yg = np.linspace(env.y_range[0], env.y_range[1], n_grid)
@@ -57,6 +113,28 @@ class CEMAdaptiveSampler:
     @property
     def pool_size(self) -> int:
         return len(self._pool)
+
+    def should_extend_to_goal(
+        self, dist_to_goal: float, goal_radius: float, rng: np.random.Generator
+    ) -> bool:
+        if not self.config.enabled:
+            return False
+        if dist_to_goal <= goal_radius:
+            return True
+        return bool(rng.random() <= self.config.goal_extend_prob)
+
+    def sample_point(self, rng: np.random.Generator) -> Tuple[float, float, bool]:
+        if rng.random() < self._fallback.goal_sample_rate:
+            return self._fallback.goal_xy[0], self._fallback.goal_xy[1], True
+
+        if self.config.enabled and self.is_ready and rng.random() < self.config.ce_prob:
+            pt = self.sample(rng)
+            if pt is not None:
+                return pt[0], pt[1], False
+
+        x = float(rng.uniform(self.env.x_range[0] + self.margin, self.env.x_range[1] - self.margin))
+        y = float(rng.uniform(self.env.y_range[0] + self.margin, self.env.y_range[1] - self.margin))
+        return x, y, False
 
     def _subsample_trajectory(self, traj_xy: np.ndarray) -> np.ndarray:
         """Subsample 2D trajectory points spaced by at least waypoint_spacing."""
@@ -82,7 +160,6 @@ class CEMAdaptiveSampler:
         subsampled = self._subsample_trajectory(np.asarray(traj_xy[:, :2], dtype=np.float64))
         self._pool.append(_TrajectoryRecord(cost=float(cost), points_xy=subsampled))
 
-        # Keep pool bounded by retaining the lowest-cost trajectories
         if len(self._pool) > self.config.max_pool_size:
             self._pool.sort(key=lambda r: r.cost)
             self._pool = self._pool[: self.config.max_pool_size]
@@ -117,7 +194,6 @@ class CEMAdaptiveSampler:
         self._last_fit_count = len(self._pool)
         self.fit_iterations += 1
 
-        # Compute normalized discrete distribution on the workspace grid
         log_probs = kde.score_samples(self._grid_points)
         log_probs = log_probs - float(np.max(log_probs))
         probs = np.exp(log_probs)
@@ -148,7 +224,7 @@ class CEMAdaptiveSampler:
         if self._kde is None:
             return None
 
-        m = self.env.safety_margin
+        m = self.margin
         x_lo, x_hi = self.env.x_range[0] + m, self.env.x_range[1] - m
         y_lo, y_hi = self.env.y_range[0] + m, self.env.y_range[1] - m
 
@@ -159,7 +235,6 @@ class CEMAdaptiveSampler:
             if x_lo <= x <= x_hi and y_lo <= y <= y_hi:
                 return (x, y)
 
-        # Fallback: clip first candidate to interior bounds
         x = float(np.clip(candidates[0, 0], x_lo, x_hi))
         y = float(np.clip(candidates[0, 1], y_lo, y_hi))
         return (x, y)

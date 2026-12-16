@@ -164,54 +164,10 @@ class PlannerConfig:
         search_radius: float = 45.0,
         safety_margin: float = 0.5,
     ) -> "PlannerConfig":
-        """Create a PlannerConfig with empirically tuned LQR, CBF, and sampling parameters."""
-        if system_type == SystemType.SINGLE_INTEGRATOR:
-            lqr = LQRConfig(
-                dt=0.05,
-                q_diag=(1.0, 1.0),
-                r_diag=(0.05, 0.05),
-                u_min=(-5.0, -5.0),
-                u_max=(5.0, 5.0),
-                goal_pos_tol=0.15,
-            )
-            cbf = CBFConfig(alpha1=2.5, alpha2=2.5, safety_margin=safety_margin)
-        elif system_type == SystemType.DOUBLE_INTEGRATOR:
-            lqr = LQRConfig(
-                dt=0.08,
-                q_diag=(1.5, 1.5, 0.8, 0.8),
-                r_diag=(0.10, 0.10),
-                u_min=(-5.0, -5.0),
-                u_max=(5.0, 5.0),
-                goal_pos_tol=0.20,
-                goal_vel_tol=0.35,
-            )
-            cbf = CBFConfig(alpha1=3.0, alpha2=3.0, safety_margin=safety_margin)
-        elif system_type == SystemType.UNICYCLE_VELOCITY:
-            lqr = LQRConfig(
-                dt=0.08,
-                q_diag=(1.5, 1.5, 1.0),
-                r_diag=(0.15, 0.10),
-                u_min=(0.0, -2.2),
-                u_max=(2.5, 2.2),
-                goal_pos_tol=0.25,
-                nominal_speed=1.5,
-            )
-            cbf = CBFConfig(alpha1=4.0, alpha2=4.0, safety_margin=safety_margin)
-        elif system_type == SystemType.UNICYCLE_ACCELERATION:
-            lqr = LQRConfig(
-                dt=0.08,
-                q_diag=(1.5, 1.5, 0.5, 0.6),
-                r_diag=(0.15, 0.15),
-                u_min=(-3.5, -2.5),
-                u_max=(3.5, 2.5),
-                goal_pos_tol=0.25,
-                goal_vel_tol=0.40,
-                nominal_speed=1.8,
-            )
-            cbf = CBFConfig(alpha1=2.5, alpha2=2.5, safety_margin=safety_margin)
-        else:
-            raise ValueError(f"Unsupported system type: {system_type}")
+        """Create a PlannerConfig using the registered preset for ``system_type``."""
+        from lqr_cbf_rrt_star.dynamics import ModelRegistry
 
+        preset = ModelRegistry.get_preset(system_type)
         return cls(
             system_type=system_type,
             step_len=step_len,
@@ -221,8 +177,8 @@ class PlannerConfig:
             max_iter=max_iter,
             solve_qp=solve_qp,
             seed=seed,
-            lqr=lqr,
-            cbf=cbf,
+            lqr=preset.lqr,
+            cbf=preset.make_cbf_config(safety_margin=safety_margin),
             adaptive_sampling=AdaptiveSamplingConfig(enabled=adaptive),
         )
 

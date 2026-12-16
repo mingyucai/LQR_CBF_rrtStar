@@ -15,7 +15,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
-from lqr_cbf_rrt_star.config import PlanningSnapshot, PlanResult, SystemType
+from lqr_cbf_rrt_star.config import PlanningSnapshot, PlanResult
+from lqr_cbf_rrt_star.dynamics import DynamicalModel
 from lqr_cbf_rrt_star.env import Environment
 from lqr_cbf_rrt_star.mpc_tracker import MPCTrackResult
 from lqr_cbf_rrt_star.rrt_star import LQRCBFRRTStar
@@ -344,7 +345,7 @@ def _compute_trajectory_telemetry(
     states: np.ndarray,
     controls: np.ndarray,
     dt: float,
-    system_type: Optional[SystemType] = None,
+    model: Optional[DynamicalModel] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute time vector, obstacle clearance, speed, and heading along a trajectory."""
     n = states.shape[0]
@@ -369,48 +370,25 @@ def _compute_trajectory_telemetry(
         dy = np.maximum(np.maximum(rect.y - pts[:, 1], 0.0), pts[:, 1] - (rect.y + rect.height))
         clearances = np.minimum(clearances, np.hypot(dx, dy))
 
-    # Instantaneous speed & heading
-    headings = np.zeros(n, dtype=np.float64)
-    speeds = np.zeros(n, dtype=np.float64)
-
-    if n >= 2:
-        dp = np.diff(pts, axis=0)
-        seg_headings = np.arctan2(dp[:, 1], dp[:, 0])
-        headings[:-1] = seg_headings
-        headings[-1] = seg_headings[-1]
-
-    if system_type == SystemType.DOUBLE_INTEGRATOR and states.shape[1] >= 4:
-        speeds = np.hypot(states[:, 2], states[:, 3])
-    elif system_type == SystemType.UNICYCLE_VELOCITY and states.shape[1] >= 3:
-        headings = states[:, 2].copy()
-        if controls.shape[0] > 0:
-            speeds[:-1] = np.abs(controls[:, 0])
-            speeds[-1] = 0.0
-    elif system_type == SystemType.UNICYCLE_ACCELERATION and states.shape[1] >= 4:
-        speeds = np.abs(states[:, 2])
-        headings = states[:, 3].copy()
-    elif states.shape[1] == 4 and system_type is None:
-        # MPC state [x, y, vx, vy]
-        speeds = np.hypot(states[:, 2], states[:, 3])
+    if model is not None:
+        speeds, headings = model.extract_speed_and_heading(states, controls, dt)
     else:
+        # MPC double-integrator trajectory [x, y, vx, vy]
+        headings = np.zeros(n, dtype=np.float64)
         if n >= 2:
-            step_speeds = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1])) / max(dt, 1e-9)
-            speeds[:-1] = step_speeds
-            speeds[-1] = step_speeds[-1]
+            dp = np.diff(pts, axis=0)
+            seg_headings = np.arctan2(dp[:, 1], dp[:, 0])
+            headings[:-1] = seg_headings
+            headings[-1] = seg_headings[-1]
+        speeds = np.hypot(states[:, 2], states[:, 3]) if states.shape[1] >= 4 else np.zeros(n)
 
     return times, clearances, speeds, headings
 
 
-def _control_labels(system_type: Optional[SystemType]) -> Tuple[str, str]:
-    if system_type == SystemType.SINGLE_INTEGRATOR:
-        return ("vx [m/s]", "vy [m/s]")
-    if system_type == SystemType.DOUBLE_INTEGRATOR or system_type is None:
-        return ("ax [m/s²]", "ay [m/s²]")
-    if system_type == SystemType.UNICYCLE_VELOCITY:
-        return ("v [m/s]", "ω [rad/s]")
-    if system_type == SystemType.UNICYCLE_ACCELERATION:
-        return ("a [m/s²]", "ω [rad/s]")
-    return ("u₁", "u₂")
+def _control_labels(model: Optional[DynamicalModel]) -> Tuple[str, str]:
+    if model is not None:
+        return model.control_labels
+    return ("ax [m/s²]", "ay [m/s²]")
 
 
 def _robot_polygon(x: float, y: float, theta: float, scale: float = 0.85) -> np.ndarray:
@@ -808,7 +786,7 @@ def plot_plan(
         # 3-5. Bottom Telemetry Strip (Clearance, Speed, Controls)
         if result.success and result.trajectory.shape[0] > 1:
             times, clearances, speeds, _ = _compute_trajectory_telemetry(
-                env, result.trajectory, result.controls, planner.config.lqr.dt, planner.config.system_type
+                env, result.trajectory, result.controls, planner.config.lqr.dt, planner.model
             )
             u_times = times[:-1]
 
@@ -861,7 +839,7 @@ def plot_plan(
                 pad=6,
                 color=th.text_primary,
             )
-            lbl0, lbl1 = _control_labels(planner.config.system_type)
+            lbl0, lbl1 = _control_labels(planner.model)
             if result.controls.shape[0] > 0:
                 ax_ctrl.plot(u_times, result.controls[:, 0], color=th.u0_color, linewidth=1.5, label=lbl0)
                 if result.controls.shape[1] > 1:
@@ -1146,19 +1124,19 @@ def animate_execution(
         exec_states = mpc_result.states
         exec_controls = mpc_result.controls
         exec_dt = mpc_result.dt
-        exec_sys: Optional[SystemType] = None
+        exec_model: Optional[DynamicalModel] = None
         exec_label = "MPC Closed-Loop Execution"
         horizons = mpc_result.predicted_horizons
     else:
         exec_states = result.trajectory
         exec_controls = result.controls
         exec_dt = planner.config.lqr.dt
-        exec_sys = planner.config.system_type
+        exec_model = planner.model
         exec_label = f"LQR-CBF Execution ({planner.config.system_type.value.replace('_', ' ').title()})"
         horizons = None
 
     times, clearances, speeds, headings = _compute_trajectory_telemetry(
-        env, exec_states, exec_controls, exec_dt, exec_sys
+        env, exec_states, exec_controls, exec_dt, exec_model
     )
     n_steps = exec_states.shape[0]
     frame_indices = np.unique(np.linspace(0, n_steps - 1, min(max_frames, n_steps), dtype=int))
@@ -1296,7 +1274,7 @@ def animate_execution(
     _style_axis(ax_ctrl, th)
     ax_ctrl.set_title("Control Commands", fontsize=9.2, fontweight="bold", loc="left", pad=5, color=th.text_primary)
     u_times = times[: exec_controls.shape[0]]
-    lbl0, lbl1 = _control_labels(exec_sys)
+    lbl0, lbl1 = _control_labels(exec_model)
     if exec_controls.shape[0] > 0:
         ax_ctrl.plot(u_times, exec_controls[:, 0], color=th.u0_color, linewidth=1.4, label=lbl0)
         if exec_controls.shape[1] > 1:

@@ -1,4 +1,4 @@
-"""LQR-CBF local steering controller with gain hash-table caching."""
+"""LQR-CBF local steering controller with gain caching and injectable SafetyFilterStrategy."""
 
 from __future__ import annotations
 
@@ -7,13 +7,19 @@ from typing import Dict, Hashable, Optional
 
 import numpy as np
 
-from lqr_cbf_rrt_star.cbf import CBFSafetyFilter
+from lqr_cbf_rrt_star.cbf import (
+    CBFSafetyFilter,
+    NoOpSafetyFilter,
+    QPFreeCBFFilter,
+    SafetyFilterStrategy,
+    SLSQPCBFQPFilter,
+)
 from lqr_cbf_rrt_star.config import LQRConfig, SteerResult
 from lqr_cbf_rrt_star.dynamics import DynamicalModel
 
 
 class LQRSteerer:
-    """Steers a dynamical system from start_state to goal_state via LQR with CBF verification.
+    """Steers a dynamical system from start_state to goal_state via LQR + SafetyFilterStrategy.
 
     Caches computed discrete-time LQR gain matrices in a hash table to avoid repeated
     Riccati solves during tree expansion and rewiring.
@@ -24,10 +30,15 @@ class LQRSteerer:
         model: DynamicalModel,
         cbf_filter: CBFSafetyFilter,
         config: Optional[LQRConfig] = None,
+        safety_strategy: Optional[SafetyFilterStrategy] = None,
     ) -> None:
         self.model = model
         self.cbf_filter = cbf_filter
         self.config = config or model.lqr_config
+        self._noop_strategy = NoOpSafetyFilter()
+        self._qp_free_strategy = QPFreeCBFFilter(cbf_filter)
+        self._qp_strategy = SLSQPCBFQPFilter(cbf_filter)
+        self.safety_strategy: SafetyFilterStrategy = safety_strategy or self._qp_free_strategy
         self.gain_cache: Dict[Hashable, np.ndarray] = {}
         self.cache_hits: int = 0
         self.cache_misses: int = 0
@@ -37,20 +48,35 @@ class LQRSteerer:
         self.cache_hits = 0
         self.cache_misses = 0
 
+    def _resolve_strategy(
+        self,
+        cbf_check: Optional[bool],
+        solve_qp: Optional[bool],
+    ) -> SafetyFilterStrategy:
+        if cbf_check is None and solve_qp is None:
+            return self.safety_strategy
+        if cbf_check is False:
+            return self._noop_strategy
+        if solve_qp is True:
+            return self._qp_strategy
+        if solve_qp is False and cbf_check is True:
+            return self._qp_free_strategy
+        return self.safety_strategy
+
     def steer(
         self,
         start_state: np.ndarray,
         goal_state: np.ndarray,
-        cbf_check: bool = True,
-        solve_qp: bool = False,
+        cbf_check: Optional[bool] = None,
+        solve_qp: Optional[bool] = None,
         max_steps: Optional[int] = None,
     ) -> SteerResult:
         """Simulate LQR-CBF trajectory from start_state toward goal_state.
 
-        If ``cbf_check=True`` and ``solve_qp=False`` (QP-free LQR-CBF-RRT*), rollout
-        terminates immediately before any step violating the CBF/HOCBF constraint,
-        returning the safe prefix trajectory.
+        Uses the injected ``safety_strategy`` by default, or honors explicit
+        ``cbf_check`` / ``solve_qp`` overrides for backward compatibility.
         """
+        strategy = self._resolve_strategy(cbf_check, solve_qp)
         dt = self.config.dt
         n_steps = (
             max_steps
@@ -87,37 +113,24 @@ class LQRSteerer:
         stall_steps = 0
 
         for k in range(n_steps):
-            u, hit = self.model.compute_control(x, g, dt, self.gain_cache)
+            u_ref, hit = self.model.compute_control(x, g, dt, self.gain_cache)
             if hit:
                 self.cache_hits += 1
             else:
                 self.cache_misses += 1
 
-            if solve_qp and cbf_check:
-                u_safe, feasible = self.cbf_filter.solve_cbf_qp(x, u, self.model)
-                if not feasible or u_safe is None:
-                    cbf_violated = True
-                    break
-                u = u_safe
-
-            x_next = self.model.step(x, u, dt)
-
-            if cbf_check and not solve_qp:
-                if not self.cbf_filter.is_safe(x, u, self.model, next_state=x_next):
-                    cbf_violated = True
-                    break
-            elif cbf_check and solve_qp:
-                if not self.cbf_filter.is_safe(x, u, self.model, next_state=x_next):
-                    cbf_violated = True
-                    break
+            u_applied, x_next, safe = strategy.filter_step(x, u_ref, self.model, dt)
+            if not safe or u_applied is None or x_next is None:
+                cbf_violated = True
+                break
 
             step_dist = math.hypot(
                 float(x_next[0] - x[0]), float(x_next[1] - x[1])
             )
             path_length += step_dist
-            control_cost += float(np.dot(u, u)) * dt
+            control_cost += float(np.dot(u_applied, u_applied)) * dt
 
-            controls[k] = u
+            controls[k] = u_applied
             states[k + 1] = x_next
             steps_taken = k + 1
             x = x_next
@@ -126,8 +139,7 @@ class LQRSteerer:
                 reached = True
                 break
 
-            # Detect stalling (negligible movement and control)
-            if step_dist < 1e-6 and float(np.dot(u, u)) < 1e-8:
+            if step_dist < 1e-6 and float(np.dot(u_applied, u_applied)) < 1e-8:
                 stall_steps += 1
                 if stall_steps >= 5:
                     break
