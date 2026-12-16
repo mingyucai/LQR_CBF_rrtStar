@@ -45,13 +45,29 @@ pytest
 
 ## macOS Desktop App
 
-Launch interactively from source or package into a standalone double-clickable `.app` bundle (no external dependencies required):
+Build and run the interactive desktop studio (select dynamics model, place/drag Start, Goal, and resizable circular obstacles, tune LQR/CBF/sampling parameters, watch live planning, and play back execution telemetry):
 
 ```bash
+# 1. Create a virtual environment and install app + packaging dependencies
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e ".[app]"
-lqr-cbf-rrt-star-app                # Run desktop studio directly
-./packaging/build_macos_app.sh      # Build dist/LQR-CBF-RRT-Star.app
+
+# 2. Run directly from source
+lqr-cbf-rrt-star-app
+
+# 3. Or package into a standalone double-clickable macOS .app bundle
+./packaging/build_macos_app.sh
+open dist/LQR-CBF-RRT-Star.app
 ```
+
+To share the built app with another Mac user (same CPU architecture), compress it with `ditto` to preserve symlinks and signatures:
+
+```bash
+ditto -c -k --sequesterRsrc --keepParent dist/LQR-CBF-RRT-Star.app LQR-CBF-RRT-Star.zip
+```
+
+*(On another Mac, right-click → **Open** on first launch, or run `xattr -cr LQR-CBF-RRT-Star.app`.)*
 
 ## Simulation and Experiment
 
